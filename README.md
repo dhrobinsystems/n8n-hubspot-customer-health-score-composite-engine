@@ -61,6 +61,8 @@ Most CRM health scores fail in production because they rely on opaque black-box 
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### Mermaid Execution Flow
 
 ```mermaid
