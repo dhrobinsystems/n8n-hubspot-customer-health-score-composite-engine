@@ -1,0 +1,12 @@
+{
+  "run_completed_at": "2026-11-30T06:00:28.904Z",
+  "dry_run": false,
+  "total_evaluated": 148,
+  "tier_distribution": {
+    "Green": 109,
+    "Yellow": 27,
+    "Red": 12
+  },
+  "downgrades_detected": 3,
+  "records_mutated": 19
+}

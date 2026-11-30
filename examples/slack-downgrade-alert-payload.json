@@ -1,0 +1,13 @@
+{
+  "channel": "YOUR_SLACK_CHANNEL_NAME",
+  "text": ":rotating_light: *Customer Health Downgrade Alert* — *zzz_TEST_Beacon_Manufacturing_Inc* dropped from *Green* to *Yellow* (64/100)",
+  "blocks": [
+    {
+      "type": "section",
+      "text": {
+        "type": "mrkdwn",
+        "text": ":rotating_light: *Customer Health Downgrade Alert*\n*Account:* zzz_TEST_Beacon_Manufacturing_Inc (`9001002003`)\n*Transition:* Green -> *Yellow* (`64/100`)\n*Pillar Breakdown:* Usage `82` | Support `47` | NPS `75` | Billing `50` | Exec `62`"
+      }
+    }
+  ]
+}
