@@ -1,0 +1,653 @@
+{
+  "name": "n8n-hubspot-customer-health-score-composite-engine",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Customer Health Score Composite Engine\n\n**Purpose:** Computes a weighted 0–100 composite customer health score across 5 pillars (Product Usage, Support Ticket Velocity, NPS, Invoice Payment Timeliness, Executive Sponsor Engagement) and classifies accounts into Red / Yellow / Green tiers.\n\n**Safety Gates:**\n- Defaults to `DRY_RUN = true` (computes & logs without mutating HubSpot).\n- Supports `TEST_PREFIX` filtering (`zzz_TEST_`) for safe staging validation.\n- Enforces idempotency via payload hash + daily score delta guard.\n- Batches HubSpot API calls to prevent 429 rate-limit bursts.",
+        "height": 280,
+        "width": 520,
+        "color": 4
+      },
+      "id": "sticky-overview",
+      "name": "Sticky Note - Architecture Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1240,
+        -260
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Scoring Weights & Thresholds\n\nDefault Weights (must sum to 1.00):\n- Product Usage: `0.30`\n- Support Ticket Velocity: `0.20`\n- NPS Score: `0.15`\n- Invoice Timeliness: `0.20`\n- Exec Sponsor Engagement: `0.15`\n\nThresholds:\n- **Green:** `75–100`\n- **Yellow:** `45–74`\n- **Red:** `0–44`",
+        "height": 260,
+        "width": 360,
+        "color": 6
+      },
+      "id": "sticky-weights",
+      "name": "Sticky Note - Scoring Model",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -680,
+        -260
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 6 * * *"
+            }
+          ]
+        }
+      },
+      "id": "node-schedule-trigger",
+      "name": "Daily Health Engine Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1220,
+        120
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "node-manual-trigger",
+      "name": "Manual On-Demand Run",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1220,
+        320
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "raw",
+        "jsonOutput": "{\n  \"dry_run\": {{ $env.HEALTH_ENGINE_DRY_RUN !== 'false' }},\n  \"test_prefix\": \"{{ $env.HEALTH_ENGINE_TEST_PREFIX || '' }}\",\n  \"batch_size\": {{ Number($env.HEALTH_ENGINE_BATCH_SIZE || 25) }},\n  \"batch_delay_ms\": {{ Number($env.HEALTH_ENGINE_BATCH_DELAY_MS || 1200) }},\n  \"weights\": {\n    \"product_usage\": {{ Number($env.WEIGHT_PRODUCT_USAGE || 0.30) }},\n    \"support_velocity\": {{ Number($env.WEIGHT_SUPPORT_VELOCITY || 0.20) }},\n    \"nps\": {{ Number($env.WEIGHT_NPS || 0.15) }},\n    \"invoice_timeliness\": {{ Number($env.WEIGHT_INVOICE_TIMELINESS || 0.20) }},\n    \"exec_engagement\": {{ Number($env.WEIGHT_EXEC_ENGAGEMENT || 0.15) }}\n  },\n  \"thresholds\": {\n    \"green_min\": {{ Number($env.THRESHOLD_GREEN_MIN || 75) }},\n    \"yellow_min\": {{ Number($env.THRESHOLD_YELLOW_MIN || 45) }}\n  },\n  \"lookback_days\": {\n    \"support_tickets\": {{ Number($env.LOOKBACK_SUPPORT_DAYS || 30) }},\n    \"exec_engagement\": {{ Number($env.LOOKBACK_EXEC_DAYS || 45) }}\n  },\n  \"slack_channel\": \"{{ $env.SLACK_ALERT_CHANNEL || 'YOUR_SLACK_CHANNEL_NAME' }}\",\n  \"hubspot_properties\": {\n    \"score\": \"chs_composite_score\",\n    \"tier\": \"chs_health_tier\",\n    \"previous_tier\": \"chs_previous_health_tier\",\n    \"breakdown\": \"chs_pillar_breakdown_json\",\n    \"last_evaluated\": \"chs_last_evaluated_at\",\n    \"payload_hash\": \"chs_last_payload_hash\"\n  }\n}",
+        "options": {}
+      },
+      "id": "node-runtime-config",
+      "name": "Load & Validate Runtime Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -960,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $input.first().json;\nconst w = cfg.weights;\nconst sum = Number((w.product_usage + w.support_velocity + w.nps + w.invoice_timeliness + w.exec_engagement).toFixed(4));\n\nif (Math.abs(sum - 1.0) > 0.001) {\n  throw new Error(`Configuration Error: Pillar weights must sum to 1.00, received ${sum}`);\n}\n\nif (cfg.thresholds.green_min <= cfg.thresholds.yellow_min) {\n  throw new Error(`Configuration Error: green_min (${cfg.thresholds.green_min}) must be greater than yellow_min (${cfg.thresholds.yellow_min})`);\n}\n\nreturn [{ json: { ...cfg, config_validated_at: new Date().toISOString() } }];"
+      },
+      "id": "node-validate-config",
+      "name": "Guardrail - Validate Weights & Thresholds",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -720,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/companies/search",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"filterGroups\": [\n    {\n      \"filters\": [\n        {\n          \"propertyName\": \"lifecyclestage\",\n          \"operator\": \"EQ\",\n          \"value\": \"customer\"\n        }{{ $json.test_prefix ? ',{\"propertyName\":\"name\",\"operator\":\"CONTAINS_TOKEN\",\"value\":\"' + $json.test_prefix + '*\"}' : '' }}\n      ]\n    }\n  ],\n  \"properties\": [\n    \"name\",\n    \"domain\",\n    \"hubspot_owner_id\",\n    \"lifecyclestage\",\n    \"chs_composite_score\",\n    \"chs_health_tier\",\n    \"chs_last_payload_hash\",\n    \"chs_product_active_seats\",\n    \"chs_product_licensed_seats\",\n    \"chs_product_weekly_active_ratio\",\n    \"chs_nps_latest_score\",\n    \"chs_invoice_avg_days_past_due\",\n    \"chs_invoice_overdue_count\"\n  ],\n  \"limit\": 100\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          }
+        }
+      },
+      "id": "node-fetch-companies",
+      "name": "HubSpot - Search Active Customer Companies",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -460,
+        220
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const cfg = $('Guardrail - Validate Weights & Thresholds').first().json;\nconst response = $input.first().json;\nconst companies = response.results || [];\n\nif (companies.length === 0) {\n  return [];\n}\n\nreturn companies.map(company => ({\n  json: {\n    company_id: company.id,\n    properties: company.properties || {},\n    config: cfg\n  }\n}));"
+      },
+      "id": "node-fanout-companies",
+      "name": "Split Active Customer Records",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -220,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "batchSize": "={{ $json.config.batch_size }}",
+        "options": {}
+      },
+      "id": "node-batch-companies",
+      "name": "Rate-Limit Batch Iterator",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        20,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/tickets/search",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"filterGroups\": [\n    {\n      \"filters\": [\n        {\n          \"propertyName\": \"associations.company\",\n          \"operator\": \"EQ\",\n          \"value\": \"{{ $json.company_id }}\"\n        },\n        {\n          \"propertyName\": \"createdate\",\n          \"operator\": \"GTE\",\n          \"value\": \"{{ Date.now() - ($json.config.lookback_days.support_tickets * 86400000) }}\"\n        }\n      ]\n    }\n  ],\n  \"properties\": [\"hs_pipeline_stage\", \"hs_ticket_priority\", \"createdate\", \"closed_date\"],\n  \"limit\": 100\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-fetch-tickets",
+      "name": "HubSpot - Fetch 30d Support Tickets",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        280,
+        100
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts/search",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"filterGroups\": [\n    {\n      \"filters\": [\n        {\n          \"propertyName\": \"associations.company\",\n          \"operator\": \"EQ\",\n          \"value\": \"{{ $json.company_id }}\"\n        },\n        {\n          \"propertyName\": \"hs_buying_role\",\n          \"operator\": \"IN\",\n          \"values\": [\"EXECUTIVE_SPONSOR\", \"DECISION_MAKER\", \"CHAMPION\"]\n        }\n      ]\n    }\n  ],\n  \"properties\": [\"firstname\", \"lastname\", \"jobtitle\", \"hs_buying_role\", \"notes_last_contacted\", \"hs_sales_email_last_replied\"],\n  \"limit\": 25\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-fetch-execs",
+      "name": "HubSpot - Fetch Executive Sponsors",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        280,
+        340
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineByPosition",
+        "options": {}
+      },
+      "id": "node-merge-signals",
+      "name": "Merge Company Signals",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        540,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\nconst items = $input.all();\nconst batchItems = $('Rate-Limit Batch Iterator').all();\nconst ticketItems = $('HubSpot - Fetch 30d Support Tickets').all();\nconst execItems = $('HubSpot - Fetch Executive Sponsors').all();\n\nconst results = [];\n\nfor (let i = 0; i < batchItems.length; i++) {\n  const record = batchItems[i].json;\n  const props = record.properties;\n  const cfg = record.config;\n  const tickets = (ticketItems[i]?.json?.results) || [];\n  const execs = (execItems[i]?.json?.results) || [];\n\n  // 1. Product Usage Pillar (0-100)\n  const licensed = Math.max(Number(props.chs_product_licensed_seats || 0), 1);\n  const active = Math.min(Number(props.chs_product_active_seats || 0), licensed);\n  const seatUtilization = (active / licensed) * 100;\n  const weeklyActiveRatio = Math.min(Math.max(Number(props.chs_product_weekly_active_ratio || 0), 0), 1) * 100;\n  const productScore = Math.round((seatUtilization * 0.5) + (weeklyActiveRatio * 0.5));\n\n  // 2. Support Ticket Velocity Pillar (0-100, inverse penalty)\n  const totalTickets = tickets.length;\n  const highPriorityTickets = tickets.filter(t => ['HIGH', 'URGENT'].includes((t.properties?.hs_ticket_priority || '').toUpperCase())).length;\n  const openTickets = tickets.filter(t => !t.properties?.closed_date).length;\n  const ticketPenalty = (totalTickets * 5) + (highPriorityTickets * 12) + (openTickets * 8);\n  const supportScore = Math.max(0, Math.min(100, 100 - ticketPenalty));\n\n  // 3. NPS Pillar (maps -100..+100 -> 0..100, neutral 60 if unrated)\n  const rawNps = props.chs_nps_latest_score;\n  let npsScore = 60;\n  if (rawNps !== null && rawNps !== undefined && rawNps !== '') {\n    const boundedNps = Math.max(-100, Math.min(100, Number(rawNps)));\n    npsScore = Math.round((boundedNps + 100) / 2);\n  }\n\n  // 4. Invoice Payment Timeliness Pillar (0-100)\n  const avgDaysPastDue = Math.max(0, Number(props.chs_invoice_avg_days_past_due || 0));\n  const overdueCount = Math.max(0, Number(props.chs_invoice_overdue_count || 0));\n  const invoicePenalty = (avgDaysPastDue * 2.5) + (overdueCount * 15);\n  const invoiceScore = Math.max(0, Math.min(100, Math.round(100 - invoicePenalty)));\n\n  // 5. Executive Sponsor Engagement Pillar (0-100)\n  let execScore = 20;\n  if (execs.length > 0) {\n    const now = Date.now();\n    const maxLookbackMs = cfg.lookback_days.exec_engagement * 86400000;\n    let bestRecencyScore = 25;\n    for (const ex of execs) {\n      const lastReply = ex.properties?.hs_sales_email_last_replied ? new Date(ex.properties.hs_sales_email_last_replied).getTime() : 0;\n      const lastContact = ex.properties?.notes_last_contacted ? new Date(ex.properties.notes_last_contacted).getTime() : 0;\n      const latestTouch = Math.max(lastReply, lastContact);\n      if (latestTouch > 0) {\n        const ageMs = Math.max(0, now - latestTouch);\n        const ratio = Math.max(0, 1 - (ageMs / maxLookbackMs));\n        const candidateScore = Math.round(35 + (ratio * 65));\n        if (candidateScore > bestRecencyScore) bestRecencyScore = candidateScore;\n      }\n    }\n    execScore = bestRecencyScore;\n  }\n\n  // Weighted Composite Score\n  const w = cfg.weights;\n  const compositeScore = Math.round(\n    (productScore * w.product_usage) +\n    (supportScore * w.support_velocity) +\n    (npsScore * w.nps) +\n    (invoiceScore * w.invoice_timeliness) +\n    (execScore * w.exec_engagement)\n  );\n\n  // Classification Tier\n  let healthTier = 'Red';\n  if (compositeScore >= cfg.thresholds.green_min) {\n    healthTier = 'Green';\n  } else if (compositeScore >= cfg.thresholds.yellow_min) {\n    healthTier = 'Yellow';\n  }\n\n  const previousTier = props.chs_health_tier || 'Unscored';\n  const previousScore = props.chs_composite_score !== undefined && props.chs_composite_score !== null && props.chs_composite_score !== '' ? Number(props.chs_composite_score) : null;\n\n  const breakdown = {\n    product_usage: productScore,\n    support_velocity: supportScore,\n    nps: npsScore,\n    invoice_timeliness: invoiceScore,\n    exec_engagement: execScore,\n    telemetry: {\n      active_seats: active,\n      licensed_seats: licensed,\n      tickets_30d: totalTickets,\n      high_priority_tickets_30d: highPriorityTickets,\n      open_tickets: openTickets,\n      avg_days_past_due: avgDaysPastDue,\n      overdue_invoices: overdueCount,\n      exec_sponsors_tracked: execs.length\n    }\n  };\n\n  const deterministicState = JSON.stringify({ compositeScore, healthTier, breakdown });\n  const payloadHash = crypto.createHash('sha256').update(deterministicState).digest('hex').slice(0, 16);\n  const isChanged = payloadHash !== (props.chs_last_payload_hash || '');\n  const isTierDowngrade = (previousTier === 'Green' && (healthTier === 'Yellow' || healthTier === 'Red')) || (previousTier === 'Yellow' && healthTier === 'Red');\n\n  results.push({\n    json: {\n      company_id: record.company_id,\n      company_name: props.name || 'Unnamed Company',\n      owner_id: props.hubspot_owner_id || null,\n      composite_score: compositeScore,\n      previous_score: previousScore,\n      health_tier: healthTier,\n      previous_tier: previousTier,\n      is_tier_downgrade: isTierDowngrade,\n      is_changed: isChanged,\n      payload_hash: payloadHash,\n      breakdown,\n      evaluated_at: new Date().toISOString(),\n      dry_run: cfg.dry_run,\n      slack_channel: cfg.slack_channel,\n      hubspot_properties: cfg.hubspot_properties\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "node-compute-composite",
+      "name": "Compute Weighted Composite Health Score",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        780,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-dry-run",
+              "leftValue": "={{ $json.dry_run }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            },
+            {
+              "id": "cond-idempotent-change",
+              "leftValue": "={{ $json.is_changed }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-gate-write",
+      "name": "Safety Gate - Live Mode & State Changed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1040,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.hubapi.com/crm/v3/objects/companies/{{ $json.company_id }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"{{ $json.hubspot_properties.score }}\": \"{{ $json.composite_score }}\",\n    \"{{ $json.hubspot_properties.tier }}\": \"{{ $json.health_tier }}\",\n    \"{{ $json.hubspot_properties.previous_tier }}\": \"{{ $json.previous_tier }}\",\n    \"{{ $json.hubspot_properties.breakdown }}\": {{ JSON.stringify(JSON.stringify($json.breakdown)) }},\n    \"{{ $json.hubspot_properties.last_evaluated }}\": \"{{ $json.evaluated_at }}\",\n    \"{{ $json.hubspot_properties.payload_hash }}\": \"{{ $json.payload_hash }}\"\n  }\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 2000
+          }
+        }
+      },
+      "id": "node-update-hubspot",
+      "name": "HubSpot - Write Composite Health Score",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        120
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-downgrade",
+              "leftValue": "={{ $('Compute Weighted Composite Health Score').item.json.is_tier_downgrade }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-check-downgrade",
+      "name": "Filter - Health Tier Downgrade Alert?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1580,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "slackApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $('Compute Weighted Composite Health Score').item.json.slack_channel }}\",\n  \"text\": \":rotating_light: *Customer Health Downgrade Alert* — *{{ $('Compute Weighted Composite Health Score').item.json.company_name }}* dropped from *{{ $('Compute Weighted Composite Health Score').item.json.previous_tier }}* to *{{ $('Compute Weighted Composite Health Score').item.json.health_tier }}* ({{ $('Compute Weighted Composite Health Score').item.json.composite_score }}/100)\",\n  \"blocks\": [\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \":rotating_light: *Customer Health Downgrade Alert*\\n*Account:* {{ $('Compute Weighted Composite Health Score').item.json.company_name }} (`{{ $('Compute Weighted Composite Health Score').item.json.company_id }}`)\\n*Transition:* {{ $('Compute Weighted Composite Health Score').item.json.previous_tier }} -> *{{ $('Compute Weighted Composite Health Score').item.json.health_tier }}* (`{{ $('Compute Weighted Composite Health Score').item.json.composite_score }}/100`)\\n*Pillar Breakdown:* Usage `{{ $('Compute Weighted Composite Health Score').item.json.breakdown.product_usage }}` | Support `{{ $('Compute Weighted Composite Health Score').item.json.breakdown.support_velocity }}` | NPS `{{ $('Compute Weighted Composite Health Score').item.json.breakdown.nps }}` | Billing `{{ $('Compute Weighted Composite Health Score').item.json.breakdown.invoice_timeliness }}` | Exec `{{ $('Compute Weighted Composite Health Score').item.json.breakdown.exec_engagement }}`\"\n      }\n    }\n  ]\n}",
+        "options": {
+          "retry": {
+            "maxTries": 3,
+            "waitBetweenTries": 1500
+          }
+        }
+      },
+      "id": "node-slack-alert",
+      "name": "Slack - Notify CS on Tier Downgrade",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1840,
+        40
+      ],
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nreturn [{\n  json: {\n    status: item.dry_run ? 'SKIPPED_DRY_RUN' : 'SKIPPED_UNCHANGED_HASH',\n    company_id: item.company_id,\n    company_name: item.company_name,\n    composite_score: item.composite_score,\n    health_tier: item.health_tier,\n    payload_hash: item.payload_hash,\n    breakdown: item.breakdown,\n    evaluated_at: item.evaluated_at\n  }\n}];"
+      },
+      "id": "node-dry-run-audit",
+      "name": "Audit Log - Dry-Run / Unchanged Record",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        340
+      ]
+    },
+    {
+      "parameters": {
+        "amount": "={{ $('Guardrail - Validate Weights & Thresholds').first().json.batch_delay_ms }}",
+        "unit": "milliseconds"
+      },
+      "id": "node-rate-limit-wait",
+      "name": "Rate-Limit Cool-Down Delay",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        2080,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const allEvaluated = $('Compute Weighted Composite Health Score').all().map(i => i.json);\nconst summary = {\n  run_completed_at: new Date().toISOString(),\n  dry_run: allEvaluated[0]?.dry_run ?? true,\n  total_evaluated: allEvaluated.length,\n  tier_distribution: {\n    Green: allEvaluated.filter(r => r.health_tier === 'Green').length,\n    Yellow: allEvaluated.filter(r => r.health_tier === 'Yellow').length,\n    Red: allEvaluated.filter(r => r.health_tier === 'Red').length\n  },\n  downgrades_detected: allEvaluated.filter(r => r.is_tier_downgrade).length,\n  records_mutated: allEvaluated.filter(r => !r.dry_run && r.is_changed).length\n};\nreturn [{ json: summary }];"
+      },
+      "id": "node-run-summary",
+      "name": "Generate Execution Audit Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        280,
+        540
+      ]
+    }
+  ],
+  "connections": {
+    "Daily Health Engine Schedule": {
+      "main": [
+        [
+          {
+            "node": "Load & Validate Runtime Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual On-Demand Run": {
+      "main": [
+        [
+          {
+            "node": "Load & Validate Runtime Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load & Validate Runtime Config": {
+      "main": [
+        [
+          {
+            "node": "Guardrail - Validate Weights & Thresholds",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Guardrail - Validate Weights & Thresholds": {
+      "main": [
+        [
+          {
+            "node": "HubSpot - Search Active Customer Companies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot - Search Active Customer Companies": {
+      "main": [
+        [
+          {
+            "node": "Split Active Customer Records",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Active Customer Records": {
+      "main": [
+        [
+          {
+            "node": "Rate-Limit Batch Iterator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate-Limit Batch Iterator": {
+      "main": [
+        [
+          {
+            "node": "Generate Execution Audit Summary",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "HubSpot - Fetch 30d Support Tickets",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "HubSpot - Fetch Executive Sponsors",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot - Fetch 30d Support Tickets": {
+      "main": [
+        [
+          {
+            "node": "Merge Company Signals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot - Fetch Executive Sponsors": {
+      "main": [
+        [
+          {
+            "node": "Merge Company Signals",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Company Signals": {
+      "main": [
+        [
+          {
+            "node": "Compute Weighted Composite Health Score",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute Weighted Composite Health Score": {
+      "main": [
+        [
+          {
+            "node": "Safety Gate - Live Mode & State Changed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Safety Gate - Live Mode & State Changed?": {
+      "main": [
+        [
+          {
+            "node": "HubSpot - Write Composite Health Score",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Audit Log - Dry-Run / Unchanged Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot - Write Composite Health Score": {
+      "main": [
+        [
+          {
+            "node": "Filter - Health Tier Downgrade Alert?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter - Health Tier Downgrade Alert?": {
+      "main": [
+        [
+          {
+            "node": "Slack - Notify CS on Tier Downgrade",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Rate-Limit Cool-Down Delay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack - Notify CS on Tier Downgrade": {
+      "main": [
+        [
+          {
+            "node": "Rate-Limit Cool-Down Delay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Audit Log - Dry-Run / Unchanged Record": {
+      "main": [
+        [
+          {
+            "node": "Rate-Limit Cool-Down Delay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rate-Limit Cool-Down Delay": {
+      "main": [
+        [
+          {
+            "node": "Rate-Limit Batch Iterator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "RevOps"
+    },
+    {
+      "name": "HubSpot"
+    },
+    {
+      "name": "Customer-Health"
+    }
+  ]
+}
